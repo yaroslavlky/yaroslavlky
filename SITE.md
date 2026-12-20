@@ -11,6 +11,10 @@ npm run dev
 
 Use `npm run build` for a static build and `npm run check` for Astro and TypeScript diagnostics.
 
+## Updating projects
+
+Edit the `projects` array in `src/data/profile.ts` to update the selected work section on both homepages. Provide English and Russian descriptions, the repository URL, optional documentation URLs, and technology tags.
+
 ## Publishing articles
 
 Add Markdown files to `src/content/articles/en/` or `src/content/articles/ru/`. Matching file names link translations. Each article needs frontmatter like this:

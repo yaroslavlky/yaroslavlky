@@ -638,3 +638,55 @@ button {
 .about-contact .icon-link svg {
   opacity: 0.58;
 }
+
+/* Selected projects */
+.project-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.project-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 21px;
+  border: 1px solid color-mix(in oklch, var(--fg) 14%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklch, var(--fg) 2%, var(--bg));
+}
+.project-card h3 {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  margin: 0 0 9px;
+}
+.project-card p {
+  margin: 0 0 16px;
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.75;
+}
+.project-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: auto 0 14px;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.project-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+.project-links .text-link {
+  font-size: 12px;
+}
+@media (max-width: 620px) {
+  .project-grid {
+    grid-template-columns: 1fr;
+  }
+}
