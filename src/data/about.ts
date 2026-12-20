@@ -1,12 +1,12 @@
 export const about = {
   ru: {
     intro: [
-      'Более трёх лет строю интерфейсы, инфраструктуру и backend для продакшн-сервисов. Работаю с frontend-архитектурой, SSR, API-контрактами, CI/CD, E2E-тестированием, observability и производительностью.',
+      'Я Full-Stack разработчик на JavaScript, TypeScript и Python. Более трёх лет строю интерфейсы, инфраструктуру и backend для продакшн-сервисов. Работаю с frontend-архитектурой, SSR, API-контрактами, CI/CD, E2E-тестированием, observability и производительностью.',
       'В рамках ВКР исследовал и запатчил баг в Chromium: покадровая перемотка видео после исправления ускорилась в 27 раз. Выступил на PiterJS #92 с докладом об этой работе.',
     ],
     interestsTitle: 'Интересы и ценности',
     interests: [
-      'Верю в качественный опенсорс фронтенд, часто изучаю различные кодовые базы и смотрю трендовые репозитории. Интересуюсь разработкой и подходами к сложным библиотекам, браузерам и dev-инструментам (сборщикам, альтернативам Node.js: Bun, Deno, линтеры и др.).',
+      'Верю в качественный опенсорс, часто изучаю различные кодовые базы и смотрю трендовые репозитории. Интересуюсь разработкой и подходами к сложным библиотекам, браузерам и dev-инструментам (сборщикам, альтернативам Node.js: Bun, Deno, линтеры и др.).',
       'Считаю, что ИИ слоп это плохо. Текущие harness и фронтир модели уже достаточно мощные, но требуют мощной донастройки. Исследую метрики продуктивности ИИ, способы уменьшения мусора и улучшения ИИ как инструмента (а не автономного агента).',
     ],
     stackTitle: 'Стек',
@@ -50,12 +50,12 @@ export const about = {
   },
   en: {
     intro: [
-      'For more than three years, I have built interfaces, infrastructure, and backend systems for production services. My work spans frontend architecture, SSR, API contracts, CI/CD, E2E testing, observability, and performance.',
+      'I am a full-stack developer working with JavaScript, TypeScript, and Python. For more than three years, I have built interfaces, infrastructure, and backend systems for production services. My work spans frontend architecture, SSR, API contracts, CI/CD, E2E testing, observability, and performance.',
       'For my bachelor’s thesis, I investigated and patched a Chromium bug: frame-by-frame video seeking became 27 times faster after the fix. I presented this work at PiterJS #92.',
     ],
     interestsTitle: 'Interests and values',
     interests: [
-      'I believe in high-quality open-source frontend software. I often study codebases and trending repositories. I am interested in complex libraries, browsers, and developer tools, including bundlers, Node.js alternatives such as Bun and Deno, and linters.',
+      'I believe in high-quality open-source software. I often study codebases and trending repositories. I am interested in complex libraries, browsers, and developer tools, including bundlers, Node.js alternatives such as Bun and Deno, and linters.',
       'I think AI slop is harmful. Current harnesses and frontier models are already powerful, but need substantial refinement. I study AI productivity metrics, ways to reduce noise, and ways to improve AI as a tool rather than an autonomous agent.',
     ],
     stackTitle: 'Stack',
