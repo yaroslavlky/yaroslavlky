@@ -7,43 +7,9 @@ language: en
 tags: ['Chromium', 'Video', 'Performance']
 ---
 
-In a video editor, the Next Frame button should show the adjacent image quickly. On a web page, the usual approach is to pause `<video>`, change `currentTime`, and wait for `seeked`. My starting point was [S. D. Mikhailyuk's study of HTMLVideoElement seeking](https://stepancar.github.io/articles/articles/html-video-element-seeking/). He was my academic supervisor. His comparison of Chromium and Safari showed a pattern in Chromium: each step took longer until the next keyframe, where the delay dropped sharply. I wanted to find out why.
+Here's how you can ask a paused video element to show a particular frame:
 
-For a step to the adjacent frame, Chromium followed its normal seek path. It flushed the renderer, moved the demuxer back to a keyframe, and decoded forward to the target. That path handles arbitrary jumps, but with repeated forward steps it does some of the same work on every request.
-
-I prepared a [Chromium media pipeline patch](https://chromium-review.googlesource.com/c/chromium/src/+/7859833), tests, and a benchmark. On the recorded Chromium 146 benchmark set, median seek time fell from 6.8 to 0.3 ms. The patch leaves the HTML API alone: the page still sets `currentTime` and receives `seeked`. Chromium takes a different internal path when its current state can serve the target.
-
-<nav class="post-toc" aria-label="Table of contents">
-  <h2>Contents</h2>
-  <ol>
-    <li><a href="#video">Talk recording</a></li>
-    <li><a href="#task">Problem and motivation</a></li>
-    <li><a href="#gop">A little video theory</a></li>
-    <li><a href="#architecture">How Chromium plays video</a></li>
-    <li><a href="#standard-seek">Finding the expensive step</a></li>
-    <li><a href="#alternatives">Other approaches</a></li>
-    <li><a href="#other-engines">Other browser engines</a></li>
-    <li><a href="#fast-path">The patch: choosing a fast path</a></li>
-    <li><a href="#demuxer">Checking the demuxer</a></li>
-    <li><a href="#renderer">Renderers, decoder, and synchronization</a></li>
-    <li><a href="#correctness">Checking the displayed frame</a></li>
-    <li><a href="#benchmark">Benchmark</a></li>
-    <li><a href="#results">Results</a></li>
-    <li><a href="#limits">Limits and materials</a></li>
-  </ol>
-</nav>
-
-<h2 id="video">Talk recording</h2>
-
-<div class="post-video"><iframe src="https://live.vkvideo.ru/app/embed/piterjs/42e6c144-f255-4568-a48f-1c44b40b2086" title="Talk on optimizing frame-by-frame seeking in Chromium" loading="lazy" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen></iframe></div>
-
-[Watch from the start of my talk, 12:27](https://live.vkvideo.ru/piterjs/record/42e6c144-f255-4568-a48f-1c44b40b2086?tc=746.946704).
-
-<h2 id="task">Problem and motivation</h2>
-
-Frame access matters in editing, video annotation, effect previews, and exporting still images. An application gets a frame, processes it, and moves to the next one. When frame processing is cheap, the time spent reaching each frame determines much of the total runtime.
-
-HTML has no standard “next frame” method. The application seeks by time:
+<p class="code-label">JavaScript · seeking to a time</p>
 
 ```js
 video.pause();
@@ -54,44 +20,48 @@ video.currentTime = targetTime;
 await seekFinished;
 ```
 
-For constant frame rate video, applications often advance by `1 / fps`. This requests a time, not a frame number. With variable frame rates or a complicated container timeline, the calculation alone cannot guarantee the exact image index.
+For a constant frame rate, you might add `1 / fps` to the current time for each step. An editor can use this to preview effects, annotate video or export individual images. It's a seek to a time, though, so the calculation alone can't guarantee a frame index for a variable-frame-rate file or a complicated container timeline.
 
-A change from 10.000 to 10.033 seconds looks small in JavaScript. The media pipeline still receives a full seek request. The `seeked` event arrives after the internal operation has completed.
+Now imagine changing `currentTime` from 10.000 to 10.033 seconds and repeating the operation. My academic supervisor, S. D. Mikhailyuk, measured the time this takes in [a study of HTMLVideoElement seeking](https://stepancar.github.io/articles/articles/html-video-element-seeking/). The results for Chromium and Safari looked rather different:
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/chromium-safari-comparison.png" alt="Two frame-step seek graphs: Chromium latency rises within a GOP, while Safari stays lower and flatter" loading="lazy" />
   <figcaption>The initial comparison shows a sawtooth latency pattern in Chromium. The Safari graph has no similar rise.</figcaption>
 </figure>
 
-The graph points toward video structure: latency grows and resets at group boundaries. Comparing Chromium with Safari helped locate the problem, but it does not measure my patch. For that, I compare two builds of the same Chromium version below.
+In Chromium, the steps get progressively slower, then suddenly become fast again. I wanted to know why a series of equally small changes to `currentTime` would produce this sawtooth.
+
+My [patch to the Chromium media pipeline](https://chromium-review.googlesource.com/c/chromium/src/+/7859833) brought the median seek time from 6.8 ms to 0.3 ms across the recorded Chromium 146 benchmark set, without changing the HTML API. To understand why it works, we'll need to look at what happens to the video between those calls.
+
+<h2 id="task">What is a seek?</h2>
+
+HTML has no standard next-frame method, so the application issues a full seek, even for a change of 33 ms. The clue to its cost lies in how compressed video stores images.
 
 <h2 id="gop">A little video theory</h2>
 
-Most video uses inter-frame compression. An I-frame can be decoded on its own. A P-frame depends on earlier reference images; a B-frame may depend on images on either side. The frames between keyframes form a Group of Pictures, or GOP.
+Most video uses inter-frame compression. An I-frame can be decoded on its own. A P-frame depends on earlier reference images, and a B-frame may need images on either side. The frames between keyframes form a group of pictures (GOP).
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/gop-slide.png" alt="All-I video compared with a GOP containing I, P, and B frames" loading="lazy" />
   <figcaption>Every frame in the top row stands alone. Frames in the lower row depend on reference images within the GOP.</figcaption>
 </figure>
 
-Containers and codecs have different jobs. MP4 stores track, packet, and timing information. A demuxer finds and passes compressed packets to a decoder, which reconstructs images using the packets and reference frames. With B-frames, reading, decoding, and display order can differ. The next packet is not necessarily the next visible frame.
+If the decoder has lost its reference images, it must start at a suitable keyframe and decode forward. Moving to the first dependent frame is cheap; moving farther into the GOP requires more work. This is just what the latency graph suggests.
+
+To see where the work happens, it helps to separate three things: the container, the compressed packets, and the decoded images. An MP4 container stores tracks, packets and timing information. The demuxer reads those packets, and a decoder reconstructs images using its reference frames. Because of B-frames, packets can arrive in a different order from the images you see.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/container-packets.png" alt="MP4 diagram showing AVFormatContext, audio and video AVStream tracks, AVPacket packets, AVCodec, and AVFrame images" loading="lazy" />
   <figcaption>The container holds tracks; tracks yield compressed packets; the decoder turns those packets into frames.</figcaption>
 </figure>
 
-The diagram uses FFmpeg structures for these stages. `AVFormatContext` describes an open container. Each `AVStream` represents a track, such as H.264 video or AAC audio. Reading produces compressed `AVPacket` objects with timestamps. A decoder configured through `AVCodec` produces `AVFrame` objects. Packets and ready frames occupy different queues. Having the file in memory does not mean the desired frame has been decoded.
+In FFmpeg, an open container is an `AVFormatContext`, with an `AVStream` for each track (say, H.264 and AAC). The demuxer yields compressed `AVPacket` objects. These normally have decode and presentation timestamps. A decoder configured through `AVCodec` produces `AVFrame` objects. The packets and the decoded images have their own queues: having the entire file in memory doesn't mean we have the frame we want.
 
-A packet usually has decode and presentation timestamps. With B-frames, the decoder can receive a packet before its image is due on screen. An application can know the exact `fps` and still has to seek on the media timeline; the pipeline determines which packets and reference images the requested time needs.
+If we reset the decoder at every step, a series of steps within one GOP can involve something like 1 + 2 + 3 decodes and so on. The cost resets at the next GOP. Over an entire video, for `N` steps and an average dependency chain of length `G`, a rough estimate of that work is `O(N · G)`, not `O(N²)`. More frequent keyframes make the standard seek cheaper, at the cost of larger files and transcoding.
 
-After a reset, the decoder must start again at a suitable keyframe and work forward to the target. Within one GOP, the cost of a series of steps can grow like 1 + 2 + 3 and so on. The growth starts over at each GOP boundary, so `O(N²)` does not describe a whole video traversal. With `N` steps and an average dependency chain of length `G`, a rough cost for the standard path is `O(N · G)`. The patch avoids repeatedly traversing that chain for suitable forward steps. New frames still have to be read and decoded. It reduces work per step rather than changing the dependence on the number of steps.
+<h2 id="architecture">Where Chromium keeps the frames</h2>
 
-The effect is clearest when keyframes are far apart. Adding keyframes shortens the standard seek path, at the cost of larger files and transcoding the source.
-
-<h2 id="architecture">How Chromium plays video</h2>
-
-In normal playback, a frame passes through four layers shown in the overview diagram: web APIs, Blink, Chromium's media stack, and platform libraries. The page works with `<video>`. The browser reads the container, decodes audio and video, synchronizes them, and passes frames toward the screen.
+Here is the part of Chromium's media stack we need. For this investigation, I'm following regular file playback through `FFmpegDemuxer`.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/media-stack-overview.png" alt="Overview of Chromium media architecture: web APIs, Blink, demuxers, pipeline, decoders, renderers, and platform libraries" loading="lazy" />
@@ -100,15 +70,13 @@ In normal playback, a frame passes through four layers shown in the overview dia
 
 ### From the video element to the pipeline
 
-The page calls `HTMLVideoElement`. Setting a source or changing `currentTime` sends a command through `HTMLMediaElement` in Blink. `WebMediaPlayerImpl` connects the element to the media stack. It starts playback and seeks, then reports readiness back to the element. Once the internal operation finishes, the page receives an event such as `seeked`. Decoding happens further down the pipeline.
-
-`PipelineController` orders asynchronous pipeline operations, including start, pause, and seek. `PipelineImpl` connects the demuxer and renderer and manages state transitions. This is where Chromium decides whether to perform a normal seek or continue from prepared data. The presentation builds this path one component at a time, from `HTMLMediaElement` through `WebMediaPlayer` and `PipelineImpl` to the demuxer and renderer.
+A change to `HTMLVideoElement.currentTime` goes through `HTMLMediaElement` in Blink and reaches `WebMediaPlayerImpl`, which connects the element to the media stack. `PipelineController` orders asynchronous operations such as playback and seeking. `PipelineImpl` manages their state transitions and coordinates the demuxer and renderer. When the seek finishes, the page gets `seeked`.
 
 ### From the file to decoded frames
 
-For a file assigned to `src`, `FFmpegDemuxer` reads the container and separates its tracks. It puts compressed packets into per-stream queues. Sequential playback keeps reading from the current position; an arbitrary reposition uses `av_seek_frame`. There is no image yet at this stage. A video packet holds data for a decoder, while an audio packet holds compressed sound.
+`FFmpegDemuxer` separates the audio and video tracks and places compressed packets into per-stream queues. During playback it reads sequentially; an arbitrary jump can reposition it using `av_seek_frame`.
 
-`VideoDecoderStream` receives video packets and passes them to a decoder. For H.264, the decoder retains reference images needed for P- and B-frames. Decoder output may arrive after the next request because processing is asynchronous, and decode order need not match display order. Chromium also chooses a decoder implementation according to platform and format. Resetting it discards state already prepared for upcoming frames.
+`VideoDecoderStream` feeds the video packets to a decoder chosen for the platform and format. The decoder retains the reference images (for example, for H.264 P- and B-frames). Results arrive asynchronously, sometimes in a different order from that of display. Resetting the decoder loses the reference state it has already prepared.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/media-flow-slide.png" alt="Compressed packets moving through FFmpegDemuxer and VideoDecoderStream into the VideoRendererAlgorithm frame queue" loading="lazy" />
@@ -117,26 +85,22 @@ For a file assigned to `src`, `FFmpegDemuxer` reads the container and separates 
 
 ### From a ready frame to the screen
 
-`RendererImpl` manages media time and coordinates `AudioRendererImpl` with `VideoRendererImpl`. Sound and image have to follow the same timeline. `VideoRendererImpl` requests decoded images and passes them to `VideoRendererAlgorithm`, where frames wait with their timestamps. The algorithm chooses the image to show now and tracks frames that are early or have been skipped.
-
-The chosen image goes to the compositor for display. When the user requests a new time, an old frame may still be queued while a new one is inside the decoder. A fast seek must discard stale data, wait for a suitable image, and update audio state.
+`RendererImpl` manages media time and coordinates `AudioRendererImpl` and `VideoRendererImpl`. `VideoRendererAlgorithm` queues decoded frames with timestamps, decides which image to display and tracks skipped frames. The chosen image then reaches the compositor.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/compositor-output.png" alt="Decoded image passing from VideoRendererAlgorithm through VideoRendererImpl to the compositor" loading="lazy" />
   <figcaption>After decoding, the video renderer selects a frame and passes it to the compositor.</figcaption>
 </figure>
 
-### Why the change spans several components
+When a seek comes in, the demuxer might already have read past the target, an earlier decode might still be in flight, and the renderer might have the right image before the audio stream is ready. This is why a change to seeking has to account for all three places. MSE (`ChunkDemuxer`) and encrypted video (CDM) are other branches of the media stack with different requirements.
 
-The system has a compressed-packet queue, requests already sent to the decoder, and a queue of ready frames. The demuxer may have read beyond the requested time while the decoder is still processing an earlier request. The video renderer may have a suitable frame while the audio renderer is waiting for data. The fast path has to check each component and report completion only when their states agree.
+The class names above can be explored in [Chromium's media code](https://chromium.googlesource.com/chromium/src/+/HEAD/media/README.md) or using [DeepWiki](https://deepwiki.com/chromium/chromium).
 
-The overview also shows MSE with `ChunkDemuxer` and encrypted video with a CDM. They enter the media stack through different paths. The patch below targets regular `src` playback through `FFmpegDemuxer`. Other demuxers would need their own safety checks.
+<h2 id="standard-seek">Why does each step get slower?</h2>
 
-[DeepWiki for chromium/chromium](https://deepwiki.com/chromium/chromium) lets you browse descriptions of the subsystems and follow them to classes and source files. Specific behavior can be checked against [Chromium's media source code](https://chromium.googlesource.com/chromium/src/+/HEAD/media/README.md) and the patch.
+Here's the normal path for a file seek, leaving out some intermediate calls.
 
-<h2 id="standard-seek">Finding the expensive step</h2>
-
-For regular `src` playback, the standard seek path is roughly:
+<p class="code-label">The regular file seek path</p>
 
 ```text
 HTMLVideoElement.currentTime
@@ -150,54 +114,57 @@ HTMLVideoElement.currentTime
   → seeked
 ```
 
-`Flush()` clears renderer state, and `Demuxer::Seek()` repositions the stream. This path handles backward seeks, long jumps, and cases where the existing queues cannot be trusted. For a step to the next frame, it discards state that may still be useful: queued packets, decoder reference images, or a ready frame near the target.
+`Flush()` clears the renderer. `Demuxer::Seek()` repositions the stream. When FFmpeg's quicker option can't find a suitable point, the `AVSeekFrame` call moves back to a suitable keyframe and the decoder works forward to the target.
 
-The measurements show a sawtooth pattern. Each step gets slower as the target moves farther from a keyframe. Latency drops again at the next keyframe.
+That is exactly what we want for a backward seek or a big jump, when the current state may be useless. But a jump of one frame is also taking this path. The decoder already had the reference images for the next frame, and the demuxer may even have read its packet. By clearing everything on each step, Chromium has to reconstruct the same part of the GOP over and over.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/seek-timeline.png" alt="Latency of consecutive seeks rising and resetting in unpatched Chromium, compared with a nearly flat patched line" loading="lazy" />
   <figcaption>The gray line is Chromium 146 without the patch; the blue line is the patched build.</figcaption>
 </figure>
 
-When FFmpeg's faster option cannot find a suitable position, the `AVSeekFrame` call moves back to the nearest keyframe. The decoder then works through the dependency chain to reach the requested time. The first step after an I-frame is relatively cheap. Later steps cost more until the next GOP boundary resets the pattern.
+The grey curve is the unmodified Chromium 146 build: the further it gets from an I-frame, the more work each seek does. After crossing the GOP boundary, the cost falls again. The nearly flat blue curve is from the patched build.
 
-The two rows of frames in the presentation show why. In all-I video, nearly every requested image can serve as a starting point. In an IPB stream, the nearest I-frame is the starting point, followed by the P- and B-frames that must be reconstructed. Flushing the decoder on every step repeats work within the same GOP. The JavaScript calculation of `targetTime` does not explain the graph's shape.
+<h2 id="alternatives">Can we fix this from JavaScript?</h2>
 
-<h2 id="alternatives">Other approaches</h2>
+Before changing Chromium, I looked at ways an application could get the next frame.
 
-Two browser methods are worth checking before changing the media pipeline. `HTMLMediaElement.seekToNextFrame()` sounds suitable, but it is non-standard and deprecated. An application that runs across browsers cannot rely on it. `fastSeek(time)` lets the browser choose a nearby convenient decode point at the expense of accuracy. Extracting a specific frame requires the precise time requested through `currentTime`.
+`HTMLMediaElement.seekToNextFrame()` sounds like the right API, but it is non-standard and deprecated. `fastSeek(time)` allows the browser to seek to a convenient nearby time, which is not sufficient when the requested image must be precise. An all-I video would help, but requires transcoding and takes more space.
 
-Another option is to transcode the video to all-I frames, like the upper row of the GOP diagram. Almost any frame can then be a starting point. This works for a media library prepared in advance. A user-supplied file would need transcoding first, and the result would take more space.
-
-Decoding can also move out of the standard video element. `ffmpeg.wasm` can read the container and extract frames in WebAssembly, giving the application control over packets, codecs, and filters. The application must load an FFmpeg build and spend its own resources on media processing. That can make sense when the product already needs FFmpeg in the browser. It is a lot of extra machinery for a Next Frame button.
-
-`WebCodecs` provides `VideoDecoder`, `EncodedVideoChunk`, and `VideoFrame`. In the diagram, the application first demuxes the container and sends compressed chunks to the decoder. WebCodecs does not demux MP4 or WebM. The example code in the slides loads the file into an `ArrayBuffer`, obtains the video stream, configures `VideoDecoder`, reads chunks, waits for decoding, and draws a `VideoFrame` on canvas.
+With `ffmpeg.wasm` we could decode frames ourselves, paying to load FFmpeg and run it in the page. WebCodecs exposes `VideoDecoder`, `EncodedVideoChunk` and `VideoFrame`, but doesn't demux MP4 or WebM. In my WebCodecs example, I load the file into an `ArrayBuffer`, demux the video track, configure the decoder, feed it chunks and draw the result on a canvas.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/webcodecs-pipeline.png" alt="WebCodecs example: container, demuxer, EncodedVideoChunk, VideoDecoder, and VideoFrame" loading="lazy" />
   <figcaption>WebCodecs decodes compressed chunks. The application still handles the container, frame order, and display.</figcaption>
 </figure>
 
-The demonstration could step to the next frame, but several pieces had to work together. The application watches the decoder queue, closes used `VideoFrame` objects, selects images by timestamp, and decides how to handle sound. [Mediabunny](https://mediabunny.dev/) helps read and write media containers. It does not make `HTMLVideoElement.currentTime` cheaper because the application is building a separate pipeline.
+This worked for stepping through frames, but I also had to handle the decoder queue, close used `VideoFrame` objects, select images by timestamp and decide what to do with audio. [Mediabunny](https://mediabunny.dev/) helps with containers; we'd still be maintaining a separate pipeline from the one behind `currentTime`.
 
-Server-side processing can use native FFmpeg, dedicated hardware, and separate worker processes. Each requested frame then consumes server resources and requires data transfer; interactive frame stepping depends on the network. That approach suits batch export or centralized processing. My work focused on local seeking in a video element with an already loaded file.
+Native FFmpeg on the server is useful for batch exports and centralized processing with dedicated hardware and workers. For interactive stepping, each request costs server resources and introduces a network dependency. I wanted to retain the ordinary video element and its already loaded file.
 
-<h2 id="other-engines">Other browser engines</h2>
+<h2 id="other-engines">What about other engines?</h2>
 
-In WebKit, `HTMLMediaElement::seek()` reaches `AVPlayerItem` through `seek(to:toleranceBefore:toleranceAfter:)`. The tolerance parameters let the system media stack account for seek precision. WebKit has a different media stack and internal contract, so the Chromium patch cannot be applied to it directly.
+WebKit sends `HTMLMediaElement::seek()` through to `AVPlayerItem` via `seek(to:toleranceBefore:toleranceAfter:)`, whose tolerances let the system media stack account for precision. That stack has a different internal contract from Chromium's.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/firefox-seek.png" alt="Firefox frame-step seek latency rising within a GOP and dropping at the next keyframe" loading="lazy" />
   <figcaption>In this Firefox measurement, latency also rises within a GOP and resets near the next keyframe.</figcaption>
 </figure>
 
-The Firefox graph also rises within a GOP and drops sharply at its boundary. It comes from one video and shows a similar latency shape; it cannot establish how Gecko's media pipeline is built. Firefox data is not included in the patch speedup calculation.
+Firefox showed a similar sawtooth on one of my videos. The shape alone doesn't tell us how Gecko is implemented. Neither Firefox nor Safari is part of the calculation of the patch's speedup.
 
-<h2 id="fast-path">The patch: choosing a fast path</h2>
+<h2 id="fast-path">Keeping the decoder's state</h2>
 
-I put the decision in `PipelineImpl::RendererWrapper::Seek()`, before the normal `Flush()` and `Demuxer::Seek()` sequence. This layer has access to the seek direction, demuxer, and renderer. The demuxer cannot tell whether the renderer is ready. `WebMediaPlayerImpl` cannot see the packet queue. `DecoderStream` does not coordinate audio with video. In `PipelineImpl`, each component can report on its own state.
+Could we move to the next frame by leaving the demuxer and decoder where they are? For nearby forward seeks, it should be possible. For a distant jump, decoding all the intervening frames might cost more than seeking to a new keyframe.
 
-The decision has three checks:
+<figure>
+  <img src="../../../articles/chromium-frame-seek/nearby-frame.png" alt="Two frame-strip jumps: a nearby target can continue decoding, while a distant one takes the regular seek path" loading="lazy" />
+  <figcaption>A short step reuses decoder state. A distant jump keeps the regular seek path.</figcaption>
+</figure>
+
+The question is where to make that decision. The demuxer doesn't know whether the renderer is ready, `WebMediaPlayerImpl` can't see the packet queue, and `DecoderStream` doesn't coordinate audio with video. I added a decision in `PipelineImpl::RendererWrapper::Seek()`, just before the usual flush and seek:
+
+<p class="code-label">C++ · PipelineImpl::RendererWrapper::Seek()</p>
 
 ```cpp
 const bool forward_seek = seek_timestamp >= renderer->GetMediaTime();
@@ -223,69 +190,56 @@ if (forward_seek && demuxer_fast_forward && renderer_fast_forward) {
   <figcaption>If either component cannot continue from its current state, Chromium uses the regular seek path.</figcaption>
 </figure>
 
-Backward seeks, an unknown read position, and a renderer waiting for data still use the standard path. The base implementation of `Demuxer::ShouldFastForward()` returns `false`, so other demuxers do not acquire the new behavior automatically. The public HTML API does not change.
+When the target is ahead and both components agree, `FastForwardTo()` replaces `AbortPendingReads`, `Flush` and `Demuxer::Seek`. `CompleteFastForwardSeek` restores the pipeline state and signals completion. If a check fails, the existing branch handles the request. The default `Demuxer::ShouldFastForward()` returns `false`, so unsupported demuxers retain their behavior.
 
-The frame-strip diagram shows two possible jumps. A nearby target can be reached by continuing decoding. For a distant target, reading every intervening frame may cost more than seeking back to a keyframe. `ShouldFastForward()` checks whether the demuxer can reach the target without repositioning; `SupportsFastForward()` checks the renderer state.
+<h2 id="demuxer">How do we know the packets are nearby?</h2>
 
-<figure>
-  <img src="../../../articles/chromium-frame-seek/nearby-frame.png" alt="Two frame-strip jumps: a nearby target can continue decoding, while a distant one takes the regular seek path" loading="lazy" />
-  <figcaption>A short step reuses decoder state. A distant jump keeps the regular seek path.</figcaption>
-</figure>
+My initial check used buffered ranges. This tells us which intervals have been loaded, but says nothing about which packets still sit in the demuxer's queue: some of them might already be inside the decoder.
 
-When both checks pass, `PipelineImpl` calls `FastForwardTo()` instead of running `AbortPendingReads`, `Flush`, and `Demuxer::Seek`. `CompleteFastForwardSeek` returns the pipeline to its working state and reports completion. If either check fails, the regular seek runs. Arbitrary `currentTime` jumps keep their existing behavior.
+I added `DecoderBufferQueue::ContainsTimestamp()`, which compares the target with the timestamps of the first and last queued packets. It checks a range, not whether an exact packet exists at that time. `FFmpegDemuxer::ShouldFastForward()` uses video as the reference stream if it's available, and audio otherwise. If the timestamp is within the queued range, the demuxer allows reading to continue.
 
-<h2 id="demuxer">Checking the demuxer</h2>
+Otherwise it looks at the last read timestamp. The patch permits targets up to 5 seconds behind the read head or 2 seconds in front. The demuxer can read ahead of playback, so a forward seek from the user's perspective may still be behind that read head. The two distances are heuristics, and an unknown position fails the check. They need more testing on different media.
 
-An early version of my check used buffered ranges. Those ranges show which time intervals have been loaded, but not which packets remain in the demuxer queue. Some packets may already have moved to the decoder. Buffered ranges could not answer the question the fast path needs.
+<h2 id="renderer">Moving audio and video together</h2>
 
-The patch adds `DecoderBufferQueue::ContainsTimestamp()`. It compares the target timestamp with the first and last packets in the current queue. This checks a timestamp range rather than finding a packet with exactly that time. `FFmpegDemuxer::ShouldFastForward()` chooses a reference stream, video if available and audio otherwise. If the target falls within the queued range, the demuxer allows reading to continue without another FFmpeg reposition.
+Next, `RendererImpl::SupportsFastForward()` needs `STATE_PLAYING` and no renderer waiting for data. A paused element has a zero `playback_rate`, but its internal renderer can be initialized with data; the patch allows that case if a video renderer exists and enough data is buffered.
 
-If the target is outside that range, the demuxer uses the last read timestamp. The patch accepts targets up to 5 seconds behind the read head or 2 seconds ahead of it. These are heuristic limits for nearby seeks; tuning them would need tests on a wider range of files. If the read position is unknown, the check returns `false`.
-
-The target can be ahead of the current playback time but behind the demuxer's read head because packets were read in advance. For a distant target, sequential reading may cost more than a new seek, so the pipeline uses the regular path.
-
-<h2 id="renderer">Renderers, decoder, and synchronization</h2>
-
-After the demuxer check, `RendererImpl::SupportsFastForward()` requires `STATE_PLAYING` and no renderer waiting for data. Frame stepping usually happens while the video element is paused: its external `playback_rate` is zero, even though the internal renderer may still be initialized and have data. The patch permits this case when a video renderer is present and enough data is buffered.
-
-On the fast path, `RendererImpl` stops its internal clock, sets the target media time, and calls `FastForwardTo()` on the audio and video renderers. A `BarrierClosure` joins their callbacks. The seek cannot finish while one stream has moved and the other still has old output.
+`RendererImpl` stops the media clock, sets the target time and calls `FastForwardTo()` in both renderers. It waits for their callbacks with a `BarrierClosure`.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/fast-forward-sequence.png" alt="FastForwardTo calls across PipelineImpl, RendererImpl, audio and video renderers, DecoderStream, and VideoRendererAlgorithm" loading="lazy" />
   <figcaption>Both renderers finish their transition before the pipeline callback runs.</figcaption>
 </figure>
 
-`AudioRendererImpl` moves the audio clock and clears stale audio buffers. `VideoRendererImpl` asks `VideoRendererAlgorithm` to remove old frames and checks whether a suitable image is already ready. If not, it requests another decoded output. A frame that began just before the target may still cover it; deleting every image with an earlier timestamp would briefly leave the renderer without the correct picture.
+`AudioRendererImpl` clears old audio buffers and moves `AudioClock` to the target. On the video side, `VideoRendererImpl` asks `VideoRendererAlgorithm` to discard old images. There's a subtlety here: a timestamp marks the beginning of a frame, and that image remains visible until the next one. A frame that starts just before the target may be precisely the one we want. The discard threshold therefore accounts for its duration.
 
-`DecoderStream::FastForwardTo()` does not call `Reset()`. It removes ready outputs below a threshold and remembers that threshold for an output still being processed by the decoder. If that output arrives after the new seek starts, it is discarded too. The decoder keeps the reference frames needed to decode subsequent images.
+`DecoderStream::FastForwardTo()` drops ready outputs below the threshold without calling `Reset()`. It remembers the threshold so that a late decoder result can be discarded too; `FrameReady` checks whether it still fits the new target. This keeps the decoder's reference frames. If the video queue has no usable image, the renderer waits for another result.
 
-A frame timestamp marks the start of display, while the image remains current until the next frame. Discarding every output with a timestamp before the target could remove an image that still covers the requested time. The discard threshold therefore accounts for frame duration. `VideoRendererAlgorithm` keeps a usable image in its queue, and `VideoRendererImpl` waits for decoder output when no such image is ready.
+Finally, `VideoRendererAlgorithm` resets its render and drop counters because they refer to the old position. If the data is ready, `RendererImpl` sends `BUFFERING_HAVE_ENOUGH` again. `WebMediaPlayerImpl::DoSeek()` lowered the ready state when we started, and this branch doesn't necessarily go through the normal flush-and-refill cycle.
 
-An old callback may arrive while the new result is being prepared. The patch checks outputs in `FrameReady` and discards images that no longer fit the target time. Audio needs a different update: stale buffers must not reach the output device, and `AudioClock` must count from the new position. The `BarrierClosure` waits for both audio and video before completing the seek.
+<h2 id="correctness">Did we actually get the right frame?</h2>
 
-Frames in `VideoRendererAlgorithm` also carry render and drop counters. The patch resets them after discarding old frames because the previous values belong to another timeline position. Once the transition finishes, `RendererImpl` reports `BUFFERING_HAVE_ENOUGH` again if data is ready. `WebMediaPlayerImpl::DoSeek()` lowers the ready state at the start of a seek, but the fast path may never run the usual flush-and-refill cycle that would raise it again.
+Landing one image off would make this a pretty poor optimization for a video editor. I added three tests:
 
-<h2 id="correctness">Checking the displayed frame</h2>
+- `PipelineImplTest.FastForwardSeek` checks that the new branch skips `Flush()` and `Demuxer::Seek()`.
+- `RendererImplTest.SupportsFastForwardAudioVideoPausedBothHaveEnough` covers paused video with enough audio and video data.
+- `RendererImplTest.SupportsFastForwardReturnsFalseWhenWaiting` checks the fallback when a renderer is waiting.
 
-A faster seek is of little use if it leaves the old frame on screen or lands one frame off. In an editor, a one-frame error changes the export. I checked both the internal path and the image the page could read.
+I also prepared synthetic H.264 and VP9 videos with the frame number encoded in pixel features. After each seek, the application read the canvas and compared the number in the image against the expected frame number. The saved set contains 32,736 check rows. Waiting for `seeked` alone wouldn't tell me which image was displayed.
 
-The patch adds three Chromium unit tests. `PipelineImplTest.FastForwardSeek` checks that the fast branch skips the usual `Flush()` and `Demuxer::Seek()`. `RendererImplTest.SupportsFastForwardAudioVideoPausedBothHaveEnough` covers a paused video with enough audio and video data. `RendererImplTest.SupportsFastForwardReturnsFalseWhenWaiting` checks the fallback when a renderer is waiting for data.
+<h2 id="benchmark">Measuring a seek</h2>
 
-For image checks, I prepared synthetic H.264 and VP9 videos whose frame numbers were encoded in pixel features. After each seek, the application read the canvas image and compared it with the expected frame number. The saved set has 32,736 check rows. `seeked` tells the page that a seek completed; this test checks which frame was actually displayed.
+The [benchmark](https://github.com/yaroslavlky/chromium-frame-seek-optimization/tree/main/benchmark) is written in Vue 3 and TypeScript. It loads a file into a `blob:` URL, pauses the video, and steps through timestamps spaced by `1 / fps`. Each step measures the elapsed time between setting `currentTime` and the `seeked` event using `performance.now()`. Once the event arrives, the next step starts. It saves the results to CSV and a JSON snapshot.
 
-<h2 id="benchmark">Benchmark</h2>
+That measures event latency, not the moment pixels appear on a physical screen. We can't interpret it as display refresh rate or raw codec throughput.
 
-The [project benchmark](https://github.com/yaroslavlky/chromium-frame-seek-optimization/tree/main/benchmark) uses Vue 3 and TypeScript. It loads each video into a `blob:` URL before a run, keeping network requests out of the measured loop. It builds a sequence of timestamps spaced by `1 / fps`, pauses the video, and measures from assigning `currentTime` to receiving `seeked` with `performance.now()`. The next step begins after that event. The tool saves CSV data and a JSON snapshot for later analysis.
+The main comparison used 60-second Big Buck Bunny clips at 480p and 720p, 30 fps, with normal and increased I-frame density. The tool supports a broader set of 30 videos, including 1080p, 2160p and 60 fps. I ran it on Ubuntu 25.10 with an AMD Ryzen AI 9 HX 370, 32 GB RAM and an NVIDIA RTX 5070.
 
-This metric measures latency to `seeked`. Time until pixels appear on the screen was not measured separately, so these results cannot be read as display refresh rate or codec throughput.
+To isolate the effect of the patch, I compared two Chromium 146 builds on that machine. The other browsers (Chrome, Brave, Firefox and Yandex Browser) have different engine versions and sometimes different sample counts, so their results are context rather than a controlled comparison.
 
-The main comparison used 60-second Big Buck Bunny videos at 480p and 720p, 30 frames per second, with normal and increased I-frame density. The tool supports a broader set of 30 videos, including 1080p, 2160p, and 60 fps. The table below summarizes recorded runs; the speedup depends on the video.
+<h2 id="results">From 6.8 ms to 0.3 ms</h2>
 
-The test machine ran Ubuntu 25.10 on an AMD Ryzen AI 9 HX 370 with 32 GB RAM and an NVIDIA RTX 5070. To measure the patch, I compared two builds of Chromium 146, one unmodified and one patched. Chrome, Brave, Firefox, and Yandex Browser results provide context; they use different engine versions and do not always have the same number of measurements.
-
-<h2 id="results">Results</h2>
-
-In the [saved summary](https://github.com/yaroslavlky/chromium-frame-seek-optimization/blob/main/benchmark-results/summary.csv), both Chromium builds have 7,204 measured seeks:
+There are 7,204 seeks for each Chromium build in the [saved summary](https://github.com/yaroslavlky/chromium-frame-seek-optimization/blob/main/benchmark-results/summary.csv).
 
 | Metric | Chromium 146 without patch | Chromium 146 with patch |
 | --- | ---: | ---: |
@@ -294,27 +248,31 @@ In the [saved summary](https://github.com/yaroslavlky/chromium-frame-seek-optimi
 | 95th percentile | 69 ms | 1 ms |
 | Calculated operation rate | 50/s | 2,734/s |
 
-The median fell by a factor of 22.7. The calculated operation rate is the number of seeks divided by their total measured time. The figure of 2,734 operations per second describes benchmark throughput; it does not mean that many images reached a monitor. The unpatched build's mean is much higher than its median because some seeks were particularly expensive. After the patch, mean and median are close.
+The median is 22.7 times lower. The mean before the patch is much higher than the median because some seeks were especially expensive; afterward the two are close.
 
 <figure>
   <img src="../../../articles/chromium-frame-seek/comparison-browsers.png" alt="Calculated seeks per second for patched and unpatched Chromium 146 alongside other browsers" loading="lazy" />
   <figcaption>The chart places both Chromium 146 builds beside other browsers. The patch effect comes from comparing the two builds of the same version.</figcaption>
 </figure>
 
-Individual videos show a wider difference. At 480p with normal keyframe density, the unpatched median was 28.0 ms, compared with 0.3 ms after the patch. With ten times as many I-frames, the unpatched build fell to 3.6 ms while the patched build stayed near 0.3 ms. At 720p, the pairs were 35.6 and 0.3 ms for a normal GOP, and 4.8 and 0.3 ms with more frequent I-frames. A nearby keyframe makes the repeated decoding in the standard path cheaper.
+The operation rate is the number of seeks divided by their total measured time. 2,734 seeks per second does not mean 2,734 images reached the monitor.
 
-These numbers describe the saved videos, builds, and test machine. They do not imply that every `currentTime` assignment in Chrome becomes 22.7 times faster. The fast branch runs only after its checks pass. Long jumps and waits for data still take the standard path, and each step still incurs browser event, decoding, synchronization, and display costs.
+The result depends on the video's GOP. At 480p, the normal-GOP median went from 28.0 ms to 0.3 ms. With ten times as many I-frames, it went from 3.6 ms to about 0.3 ms. At 720p the corresponding pairs were 35.6 and 0.3 ms, and 4.8 and 0.3 ms. Denser keyframes already save work in the regular path, leaving less work for the patch to remove.
 
-<h2 id="limits">Limits and materials</h2>
+<h2 id="limits">What this patch does, and doesn't, cover</h2>
 
-The patch targets short forward moves in regular `src` playback through `FFmpegDemuxer`. It does not optimize `MSE` or `ChunkDemuxer`, backward seeking, or distant jumps. The 5- and 2-second demuxer windows are engineering heuristics. Tuning them would need another experiment with more varied files.
+The speedup comes from reusing work that Chromium has already done: compressed packets, reference images and sometimes an entirely decoded frame. New images still need decoding, and we still pay for event dispatch, synchronization and display.
 
-Frame checks covered H.264 and VP9. AV1, HEVC, and different hardware decoders need additional runs because their behavior when decoder state is preserved may differ. I did not profile the hardware decode path separately.
+The numbers apply to these files, builds and the test machine. This is a proposed change to Chromium, not a claim about the performance of an installed Chrome release. The patch targets short forward seeks during regular `src` playback with `FFmpegDemuxer`. It doesn't optimize MSE or `ChunkDemuxer`, backward jumps or distant seeks; the regular path handles unsupported cases. The 5- and 2-second windows should be tested on a wider set of files. My frame checks covered H.264 and VP9. AV1, HEVC and other hardware decoder implementations need their own tests; I haven't profiled the hardware decode path separately.
 
-The [project repository](https://github.com/yaroslavlky/chromium-frame-seek-optimization) contains the C++ changes, unit tests, benchmark, and summary data. The original problem is tracked in [Chromium issue 418456081](https://issues.chromium.org/issues/418456081). Measurements came from a Chromium build with the patch; they do not describe the performance of a regular installed Chrome build.
+The original issue is [Chromium issue 418456081](https://issues.chromium.org/issues/418456081). For the implementation and reproduction materials:
 
-Materials:
+- [Chromium code review](https://chromium-review.googlesource.com/c/chromium/src/+/7859833)
+- [Project repository: C++ patch, tests, benchmark and data](https://github.com/yaroslavlky/chromium-frame-seek-optimization)
+- [Presentation (PDF)](../../../articles/chromium-frame-seek/presentation.pdf)
 
-- [Presentation (PDF)](../../../articles/chromium-frame-seek/presentation.pdf): media pipeline diagrams, code excerpts, and benchmark plots.
-- [Chromium code review](https://chromium-review.googlesource.com/c/chromium/src/+/7859833): the proposed change and discussion.
-- [Code, tests, and benchmark](https://github.com/yaroslavlky/chromium-frame-seek-optimization): sources for reproducing the experiment.
+<h2 id="video">Talk recording</h2>
+
+<div class="post-video"><iframe src="https://live.vkvideo.ru/app/embed/piterjs/42e6c144-f255-4568-a48f-1c44b40b2086" title="Talk on optimizing frame-by-frame seeking in Chromium" loading="lazy" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen></iframe></div>
+
+[Watch from the start of my talk, 12:27](https://live.vkvideo.ru/piterjs/record/42e6c144-f255-4568-a48f-1c44b40b2086?tc=746.946704).
