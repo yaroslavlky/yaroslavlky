@@ -3,7 +3,7 @@ import { getCollection, render } from 'astro:content';
 import BaseLayout from '../../../layouts/BaseLayout.astro';
 import HugeIcon from '../../../components/HugeIcon.astro';
 import { ArrowLeft01Icon } from '@hugeicons/core-free-icons';
-import { assetPath, path, ui, type Language } from '../../../i18n';
+import { path, ui, type Language } from '../../../i18n';
 
 export async function getStaticPaths() {
   const articles = await getCollection('articles', ({ data }) => !data.draft);
@@ -18,5 +18,19 @@ const sibling = (await getCollection('articles', ({ data }) => !data.draft && da
 const alternate = sibling ? undefined : path(otherLang, 'articles');
 ---
 <BaseLayout lang={lang} title={article.data.title} description={article.data.description} cover={article.data.cover} alternate={alternate}>
-  <article class="post"><a class="back-link icon-link" href={path(lang, 'articles')}><HugeIcon icon={ArrowLeft01Icon} />{ui[lang].backArticles}</a><header class="post-header"><div class="article-meta"><time datetime={article.data.published.toISOString()}>{date}</time><span aria-hidden="true">·</span><span>{article.data.tags.join(' / ')}</span></div><h1>{article.data.title}</h1><p>{article.data.description}</p></header>{article.data.cover && <img class="post-cover" src={assetPath(article.data.cover)} alt={lang === 'ru' ? 'Первый слайд доклада «Оптимизация покадровой перемотки в Chromium»' : 'Title slide of the talk on frame-by-frame seeking in Chromium'} /> }<div class="prose"><Content /></div></article>
+  <article class="post">
+    <a class="back-link icon-link" href={path(lang, 'articles')}>
+      <HugeIcon icon={ArrowLeft01Icon} />{ui[lang].backArticles}
+    </a>
+    <header class="post-header">
+      <h1>{article.data.title}</h1>
+      <time datetime={article.data.published.toISOString()}>{date}</time>
+    </header>
+    <div class="prose"><Content /></div>
+    <footer class="post-footer">
+      <a class="back-link icon-link" href={path(lang, 'articles')}>
+        <HugeIcon icon={ArrowLeft01Icon} />{ui[lang].backArticles}
+      </a>
+    </footer>
+  </article>
 </BaseLayout>

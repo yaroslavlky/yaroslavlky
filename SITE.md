@@ -17,6 +17,8 @@ Edit the `projects` array in `src/data/profile.ts` to update the selected work s
 
 ## Publishing articles
 
+Follow the [article format and mandatory Humanizer workflow](AGENTS.md) before publishing.
+
 Add Markdown files to `src/content/articles/en/` or `src/content/articles/ru/`. Matching file names link translations. Each article needs frontmatter like this:
 
 ```yaml
